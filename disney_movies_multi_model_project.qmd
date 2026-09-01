@@ -1,0 +1,1505 @@
+
+# Project Overview
+
+This project studies Disney movie performance from several different perspectives rather than treating success as a single outcome. The dataset contains financial, critical, audience, streaming, franchise, production, and content-related variables.
+
+The project addresses five research questions:
+
+1. **Can pre-release information predict a movie's commercial success category?**
+2. **Does a larger production/marketing investment necessarily lead to higher box office, and do non-financial movie characteristics improve prediction?**
+3. **Do critics and audiences generally agree, and how accurately can audience scores be predicted from critic reviews and movie characteristics?**
+4. **Does theatrical success translate into stronger streaming engagement?**
+5. **Are there distinct movie strategy/performance archetypes that are not captured by the existing success labels?**
+
+For supervised questions, several candidate models are compared with cross-validation. The model with the strongest validation performance is selected before final test-set evaluation. This avoids choosing a model only because it happens to perform well on one test split.
+
+> **Important limitation:** The dataset appears to contain simulated or synthetic-style movie records. Therefore, results should be interpreted as patterns within this dataset, not as causal claims about Disney's actual historical business performance.
+
+# Section 1 — Setup
+
+```{python}
+# If needed, install packages once in your environment:
+# pip install pandas numpy matplotlib scikit-learn
+
+import warnings
+warnings.filterwarnings("ignore")
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import (
+    train_test_split,
+    StratifiedKFold,
+    KFold,
+    cross_val_score
+)
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    classification_report,
+    confusion_matrix,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+    silhouette_score
+)
+from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    ExtraTreesClassifier,
+    GradientBoostingClassifier,
+    RandomForestRegressor,
+    ExtraTreesRegressor,
+    GradientBoostingRegressor
+)
+from sklearn.inspection import permutation_importance
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+
+RANDOM_STATE = 42
+```
+
+# Section 2 — Load and Inspect the Dataset
+
+```{python}
+possible_paths = [
+    Path("disney_movies_dataset.csv"),
+    Path("/mnt/data/disney_movies_dataset.csv")
+]
+
+data_path = next((p for p in possible_paths if p.exists()), None)
+
+if data_path is None:
+    raise FileNotFoundError(
+        "disney_movies_dataset.csv was not found. "
+        "Place the CSV in the same folder as this QMD file."
+    )
+
+df = pd.read_csv(data_path)
+
+print("Dataset shape:", df.shape)
+display(df.head())
+```
+
+```{python}
+print("Number of rows:", len(df))
+print("Number of columns:", df.shape[1])
+
+missing_summary = (
+    df.isna()
+      .sum()
+      .sort_values(ascending=False)
+      .to_frame("Missing_Values")
+)
+
+display(missing_summary.head(15))
+```
+
+```{python}
+display(
+    df[
+        [
+            "budget_million_usd",
+            "box_office_million_usd",
+            "profit_million",
+            "roi_percent",
+            "imdb_rating",
+            "audience_score",
+            "rotten_tomatoes_score",
+            "streaming_hours_million",
+            "global_popularity_index"
+        ]
+    ].describe().T
+)
+```
+
+# Section 3 — Helper Functions for Model Comparison
+
+The following functions build preprocessing pipelines, compare models by cross-validation, and return the best model. Numeric variables are standardized when needed, while categorical variables are one-hot encoded.
+
+```{python}
+def build_preprocessor(X, scale_numeric=True):
+    numeric_features = X.select_dtypes(include=np.number).columns.tolist()
+    categorical_features = X.select_dtypes(exclude=np.number).columns.tolist()
+
+    numeric_transformer = (
+        StandardScaler() if scale_numeric else "passthrough"
+    )
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", numeric_transformer, numeric_features),
+            (
+                "cat",
+                OneHotEncoder(
+                    handle_unknown="ignore",
+                    sparse_output=False
+                ),
+                categorical_features
+            )
+        ],
+        remainder="drop"
+    )
+
+    return preprocessor
+
+
+def compare_classifiers(X, y, models, scoring="f1_weighted"):
+    cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=RANDOM_STATE
+    )
+
+    results = []
+    fitted_pipelines = {}
+
+    for name, model in models.items():
+        pipeline = Pipeline(
+            steps=[
+                ("preprocessor", build_preprocessor(X)),
+                ("model", model)
+            ]
+        )
+
+        scores = cross_val_score(
+            pipeline,
+            X,
+            y,
+            cv=cv,
+            scoring=scoring,
+            n_jobs=-1
+        )
+
+        results.append(
+            {
+                "Model": name,
+                "Mean_CV_Score": scores.mean(),
+                "Std_CV_Score": scores.std()
+            }
+        )
+
+        fitted_pipelines[name] = pipeline
+
+    results_df = (
+        pd.DataFrame(results)
+          .sort_values("Mean_CV_Score", ascending=False)
+          .reset_index(drop=True)
+    )
+
+    best_name = results_df.loc[0, "Model"]
+
+    return results_df, best_name, fitted_pipelines[best_name]
+
+
+def compare_regressors(X, y, models):
+    cv = KFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=RANDOM_STATE
+    )
+
+    results = []
+    fitted_pipelines = {}
+
+    for name, model in models.items():
+        pipeline = Pipeline(
+            steps=[
+                ("preprocessor", build_preprocessor(X)),
+                ("model", model)
+            ]
+        )
+
+        mae_scores = -cross_val_score(
+            pipeline,
+            X,
+            y,
+            cv=cv,
+            scoring="neg_mean_absolute_error",
+            n_jobs=-1
+        )
+
+        r2_scores = cross_val_score(
+            pipeline,
+            X,
+            y,
+            cv=cv,
+            scoring="r2",
+            n_jobs=-1
+        )
+
+        results.append(
+            {
+                "Model": name,
+                "Mean_CV_MAE": mae_scores.mean(),
+                "Std_CV_MAE": mae_scores.std(),
+                "Mean_CV_R2": r2_scores.mean(),
+                "Std_CV_R2": r2_scores.std()
+            }
+        )
+
+        fitted_pipelines[name] = pipeline
+
+    results_df = (
+        pd.DataFrame(results)
+          .sort_values(
+              ["Mean_CV_R2", "Mean_CV_MAE"],
+              ascending=[False, True]
+          )
+          .reset_index(drop=True)
+    )
+
+    best_name = results_df.loc[0, "Model"]
+
+    return results_df, best_name, fitted_pipelines[best_name]
+
+
+def regression_test_metrics(y_true, y_pred):
+    return pd.DataFrame(
+        {
+            "Metric": ["MAE", "RMSE", "R2"],
+            "Value": [
+                mean_absolute_error(y_true, y_pred),
+                np.sqrt(mean_squared_error(y_true, y_pred)),
+                r2_score(y_true, y_pred)
+            ]
+        }
+    )
+
+
+def show_permutation_importance(model, X_test, y_test, scoring, top_n=12):
+    result = permutation_importance(
+        model,
+        X_test,
+        y_test,
+        scoring=scoring,
+        n_repeats=10,
+        random_state=RANDOM_STATE,
+        n_jobs=-1
+    )
+
+    importance_df = pd.DataFrame(
+        {
+            "Feature": X_test.columns,
+            "Importance": result.importances_mean
+        }
+    ).sort_values("Importance", ascending=False)
+
+    display(importance_df.head(top_n))
+
+    top = importance_df.head(top_n).sort_values("Importance")
+
+    plt.figure(figsize=(8, 5))
+    plt.barh(top["Feature"], top["Importance"])
+    plt.xlabel("Permutation Importance")
+    plt.title("Top Predictive Features")
+    plt.tight_layout()
+    plt.show()
+
+    return importance_df
+```
+
+# Section 4 — Research Question 1: Can Pre-Release Information Predict Commercial Success?
+
+## Research Question
+
+**Can information available before or around release predict whether a movie will become a Flop, Average performer, Hit, Blockbuster, or Mega Blockbuster?**
+
+This is a **multiclass classification** problem. To reduce target leakage, direct outcome variables such as box office, profit, ROI, opening weekend, popularity, streaming performance, and awards are intentionally excluded.
+
+Candidate models:
+
+- Multinomial Logistic Regression
+- Random Forest
+- Extra Trees
+- Gradient Boosting
+
+The best model is selected using **5-fold cross-validated weighted F1**.
+
+```{python}
+rq1_features = [
+    "release_year",
+    "movie_type",
+    "genre",
+    "sub_genre",
+    "runtime_minutes",
+    "rating",
+    "language",
+    "country",
+    "animation_type",
+    "studio",
+    "budget_million_usd",
+    "production_cost_million_usd",
+    "marketing_cost_million_usd",
+    "cinemas_released",
+    "franchise",
+    "princess_movie",
+    "animal_sidekick",
+    "magic_theme",
+    "musical",
+    "family_friendly",
+    "based_on_book",
+    "based_on_true_story",
+    "remake",
+    "sequel",
+    "prequel",
+    "cinematic_universe",
+    "target_age_group",
+    "holiday_release",
+    "summer_release"
+]
+
+X1 = df[rq1_features].copy()
+y1 = df["success_category"].copy()
+
+X1_train, X1_test, y1_train, y1_test = train_test_split(
+    X1,
+    y1,
+    test_size=0.20,
+    random_state=RANDOM_STATE,
+    stratify=y1
+)
+
+rq1_models = {
+    "Logistic Regression": LogisticRegression(
+        max_iter=3000,
+        class_weight="balanced"
+    ),
+    "Random Forest": RandomForestClassifier(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        class_weight="balanced",
+        min_samples_leaf=2
+    ),
+    "Extra Trees": ExtraTreesClassifier(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        class_weight="balanced",
+        min_samples_leaf=2
+    ),
+    "Gradient Boosting": GradientBoostingClassifier(
+        random_state=RANDOM_STATE
+    )
+}
+
+rq1_cv, rq1_best_name, rq1_best_model = compare_classifiers(
+    X1_train,
+    y1_train,
+    rq1_models,
+    scoring="f1_weighted"
+)
+
+display(rq1_cv)
+print("Best RQ1 model:", rq1_best_name)
+```
+
+# Can pre-release information predict a movie's commercial success category?
+
+**Not reliably.** Among the tested models, Extra Trees achieved the highest cross-validated weighted F1 score (0.245), but the overall predictive performance remained weak. This suggests that the available pre-release characteristics alone are insufficient to reliably distinguish among commercial success categories.
+
+
+```{python}
+rq1_best_model.fit(X1_train, y1_train)
+rq1_pred = rq1_best_model.predict(X1_test)
+
+rq1_metrics = pd.DataFrame(
+    {
+        "Metric": [
+            "Accuracy",
+            "Weighted Precision",
+            "Weighted Recall",
+            "Weighted F1"
+        ],
+        "Value": [
+            accuracy_score(y1_test, rq1_pred),
+            precision_score(
+                y1_test,
+                rq1_pred,
+                average="weighted",
+                zero_division=0
+            ),
+            recall_score(
+                y1_test,
+                rq1_pred,
+                average="weighted",
+                zero_division=0
+            ),
+            f1_score(
+                y1_test,
+                rq1_pred,
+                average="weighted",
+                zero_division=0
+            )
+        ]
+    }
+)
+
+display(rq1_metrics)
+print(classification_report(y1_test, rq1_pred, zero_division=0))
+```
+
+# RQ1 Result: 
+Extra Trees was the best-performing model, achieving a cross-validated weighted F1 score of 0.245 and a test weighted F1 score of 0.261, with 28.5% accuracy. However, its overall predictive performance was weak, particularly for Flop, Blockbuster, and Mega Blockbuster movies. Therefore, the available pre-release characteristics alone cannot reliably predict a movie's commercial success category. This suggests that commercial success may also depend on post-release audience response, competition, word of mouth, and other factors not captured by the pre-release variables.
+
+
+```{python}
+# Confusion Matrix with clear Actual / Predicted labels
+
+rq1_cm = pd.DataFrame(
+    confusion_matrix(
+        y1_test,
+        rq1_pred,
+        labels=rq1_best_model.classes_
+    ),
+    index=rq1_best_model.classes_,
+    columns=rq1_best_model.classes_
+)
+
+# Add clear axis labels
+rq1_cm.index.name = "Actual ↓"
+rq1_cm.columns.name = "Predicted →"
+
+display(rq1_cm)
+```
+
+# Confusion Matrix Analysis: 
+The confusion matrix further demonstrates the model's limited ability to distinguish among commercial success categories. The Extra Trees model performed best for the Average category, correctly identifying 34 of 65 movies (52.3% recall). In contrast, it correctly identified only 4 of 38 Blockbusters, 2 of 23 Flops, and 1 of 13 Mega Blockbusters. Many movies from these categories were instead classified as Average or Hit. This indicates that the model tends to predict middle-performing categories and struggles to identify extreme commercial outcomes. Therefore, pre-release characteristics in this dataset are not sufficient to reliably distinguish major successes from major failures.
+
+
+```{python}
+rq1_importance = show_permutation_importance(
+    rq1_best_model,
+    X1_test,
+    y1_test,
+    scoring="f1_weighted"
+)
+```
+
+# Feature Importance Analysis: 
+Genre had the highest permutation importance (0.021), followed by production cost (0.019) and marketing cost (0.019). Other relatively useful predictors included remake status, release year, country, studio, and budget. However, all permutation importance values were small. Combined with the model's low weighted F1 score, this suggests that no individual pre-release characteristic provided strong predictive power for commercial success. Genre and financial investment contributed some information, but they were insufficient to reliably distinguish successful movies from unsuccessful ones.
+
+
+### Interpretation
+
+If weighted F1 is meaningfully above a simple majority-class baseline, pre-release characteristics contain useful predictive information. If performance is weak, the result is still meaningful: commercial success may depend heavily on post-release reception, competition, word of mouth, or variables not present in the dataset.
+
+
+
+
+
+# Section 5 — Research Question 2: Does Bigger Investment Necessarily Produce Bigger Box Office?
+
+## Research Question
+
+**How well can box office revenue be predicted from financial investment alone, and do movie/IP characteristics add meaningful predictive value?**
+
+This question is deliberately comparative. A large budget may increase scale and distribution, but spending alone does not guarantee demand.
+
+Two feature sets are tested:
+
+- **Financial-only model:** budget, production cost, marketing cost, and cinema count.
+- **Expanded model:** financial variables plus movie type, genre, franchise/IP, release timing, and content characteristics.
+
+For each feature set, several regression models are compared.
+
+```{python}
+rq2_financial_features = [
+    "budget_million_usd",
+    "production_cost_million_usd",
+    "marketing_cost_million_usd",
+    "cinemas_released"
+]
+
+rq2_expanded_features = rq2_financial_features + [
+    "release_year",
+    "movie_type",
+    "genre",
+    "sub_genre",
+    "runtime_minutes",
+    "rating",
+    "language",
+    "country",
+    "animation_type",
+    "studio",
+    "franchise",
+    "princess_movie",
+    "magic_theme",
+    "musical",
+    "family_friendly",
+    "based_on_book",
+    "based_on_true_story",
+    "remake",
+    "sequel",
+    "prequel",
+    "target_age_group",
+    "holiday_release",
+    "summer_release"
+]
+
+rq2_models = {
+    "Linear Regression": LinearRegression(),
+    "Ridge Regression": Ridge(alpha=10.0),
+    "Random Forest": RandomForestRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Extra Trees": ExtraTreesRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Gradient Boosting": GradientBoostingRegressor(
+        random_state=RANDOM_STATE
+    )
+}
+
+rq2_target = df["box_office_million_usd"].copy()
+
+rq2_train_idx, rq2_test_idx = train_test_split(
+    np.arange(len(df)),
+    test_size=0.20,
+    random_state=RANDOM_STATE
+)
+
+X2_fin_train = df.iloc[rq2_train_idx][rq2_financial_features].copy()
+X2_fin_test = df.iloc[rq2_test_idx][rq2_financial_features].copy()
+
+X2_full_train = df.iloc[rq2_train_idx][rq2_expanded_features].copy()
+X2_full_test = df.iloc[rq2_test_idx][rq2_expanded_features].copy()
+
+y2_train = rq2_target.iloc[rq2_train_idx]
+y2_test = rq2_target.iloc[rq2_test_idx]
+```
+
+```{python}
+rq2_fin_cv, rq2_fin_best_name, rq2_fin_best_model = compare_regressors(
+    X2_fin_train,
+    y2_train,
+    rq2_models
+)
+
+rq2_full_cv, rq2_full_best_name, rq2_full_best_model = compare_regressors(
+    X2_full_train,
+    y2_train,
+    rq2_models
+)
+
+print("Financial-only models:")
+display(rq2_fin_cv)
+
+print("Expanded models:")
+display(rq2_full_cv)
+
+print("Best financial-only model:", rq2_fin_best_name)
+print("Best expanded model:", rq2_full_best_name)
+```
+
+# RQ2 Analysis
+
+For the financial-only feature set, Linear Regression achieved the best cross-validation performance, with a mean MAE of 428.47 million USD and a mean R² of 0.315. This means that budget, production cost, marketing cost, and number of cinemas together explained approximately 31.5% of the variation in box office revenue. Ridge Regression produced almost identical results (R² = 0.313), suggesting that the relationship captured by these financial variables is relatively stable and that regularization provides little additional benefit.
+
+The tree-based models performed worse in the financial-only setting. Random Forest achieved an R² of 0.244, while Extra Trees and Gradient Boosting produced R² values of 0.229 and 0.221. This suggests that, for these financial variables, a relatively simple linear relationship describes box office performance better than the nonlinear patterns learned by the tree-based models.
+
+For the expanded feature set, Random Forest became the best model, achieving a mean R² of 0.266 and MAE of 441.72 million USD. However, this was still worse than the financial-only Linear Regression model, which achieved both a higher R² (0.315 vs. 0.266) and a lower MAE (428.47 vs. 441.72 million USD).
+
+Most importantly, adding variables such as genre, franchise status, movie type, remake/sequel status, release timing, and other movie characteristics did not improve overall box office prediction. In fact, predictive performance decreased. This indicates that these additional characteristics do not provide enough incremental predictive information to compensate for the extra model complexity.
+
+The particularly poor performance of expanded Linear Regression (R² = -0.045) also suggests that simply adding many categorical and content-related variables to a linear model creates a poorly generalizing specification. Random Forest handled the expanded feature space substantially better, but still could not outperform the simpler financial-only model.
+
+
+
+```{python}
+rq2_fin_best_model.fit(X2_fin_train, y2_train)
+rq2_full_best_model.fit(X2_full_train, y2_train)
+
+rq2_fin_pred = rq2_fin_best_model.predict(X2_fin_test)
+rq2_full_pred = rq2_full_best_model.predict(X2_full_test)
+
+rq2_comparison = pd.DataFrame(
+    {
+        "Model_Set": ["Financial Only", "Expanded"],
+        "Best_Model": [rq2_fin_best_name, rq2_full_best_name],
+        "MAE": [
+            mean_absolute_error(y2_test, rq2_fin_pred),
+            mean_absolute_error(y2_test, rq2_full_pred)
+        ],
+        "RMSE": [
+            np.sqrt(mean_squared_error(y2_test, rq2_fin_pred)),
+            np.sqrt(mean_squared_error(y2_test, rq2_full_pred))
+        ],
+        "R2": [
+            r2_score(y2_test, rq2_fin_pred),
+            r2_score(y2_test, rq2_full_pred)
+        ]
+    }
+)
+
+display(rq2_comparison)
+```
+
+```{python}
+plt.figure(figsize=(7, 5))
+plt.scatter(
+    df["budget_million_usd"],
+    df["box_office_million_usd"],
+    alpha=0.55
+)
+plt.xlabel("Budget (Million USD)")
+plt.ylabel("Box Office (Million USD)")
+plt.title("Budget vs. Box Office")
+plt.tight_layout()
+plt.show()
+```
+
+
+# RQ2 — Budget vs. Box Office Analysis
+
+The scatter plot shows a positive relationship between movie budget and box office revenue. Lower-budget movies are concentrated at relatively low box office levels, while movies with larger budgets have a greater chance of achieving very high revenues. For example, most of the movies earning above $2 billion are located in the higher-budget range.
+
+However, the relationship is far from deterministic. As budget increases, the spread of box office outcomes becomes much wider. Movies with budgets around $300–450 million range from only a few hundred million dollars in box office revenue to more than $4 billion. Therefore, movies with similar production budgets can have dramatically different commercial outcomes.
+
+This pattern helps explain why the financial-only Linear Regression model achieved only a moderate CV R² of 0.315. Budget and other financial variables provide useful predictive information, but a substantial amount of box office variation remains unexplained.
+
+
+```{python}
+rq2_importance = show_permutation_importance(
+    rq2_full_best_model,
+    X2_full_test,
+    y2_test,
+    scoring="r2"
+)
+```
+
+# RQ2 — Feature Importance Analysis
+
+The permutation importance results show that budget was by far the most influential predictor of box office revenue, with an importance score of 0.295. This was substantially higher than production cost (0.062) and marketing cost (0.039). Therefore, among the variables included in the expanded model, the overall movie budget contained the greatest amount of predictive information about box office performance.
+
+In contrast, non-financial movie characteristics contributed very little additional predictive value. Genre had an importance of only 0.009, while summer release, movie type, prequel status, musical status, runtime, animation type, and studio all had importance scores below 0.006. Even the number of cinemas released had relatively low importance (0.004) in this model.
+
+This helps explain the earlier model comparison. The financial-only Linear Regression achieved a higher CV R² (0.315) than the best expanded model, Random Forest (0.266). Although movie characteristics such as genre and release strategy may be associated with box office performance, they did not substantially improve prediction once financial variables were already included.
+
+
+### Interpretation
+
+The comparison answers both sides of the question. If the expanded model clearly outperforms the financial-only model, spending matters but is not sufficient by itself. If the improvement is small, financial scale may already capture much of the predictable variation in box office within this dataset.
+
+This is **predictive association**, not proof that increasing a movie budget causes higher revenue.
+
+
+
+
+# Section 6 — Research Question 3: Do Critics and Audiences Agree?
+
+## Research Question
+
+**How closely are critic evaluations related to audience evaluations, and can audience scores be predicted from critic scores plus movie characteristics?**
+
+This question examines whether professional reviews and audience reception tell the same story.
+
+```{python}
+critic_audience_corr = df[
+    [
+        "audience_score",
+        "rotten_tomatoes_score",
+        "metacritic_score",
+        "critic_rating"
+    ]
+].corr()
+
+display(critic_audience_corr)
+```
+
+# RQ3 — Correlation Analysis
+
+The correlation matrix shows strong positive relationships between audience scores and all three critic-based measures. Audience score has a correlation of 0.830 with Metacritic score, 0.826 with Rotten Tomatoes score, and 0.805 with critic rating. These values indicate that movies receiving stronger professional reviews also tend to receive higher audience evaluations.
+
+Among the three measures, Metacritic score has the strongest relationship with audience score (r = 0.830), although the differences are relatively small. This suggests that no single critic measure is dramatically better aligned with audience opinion than the others.
+
+The strongest relationship in the entire matrix is between Rotten Tomatoes score and critic rating (r = 0.974). This extremely high correlation suggests that these two variables contain very similar information about critical reception. Therefore, including both variables in a simple regression model could also introduce substantial multicollinearity.
+
+However, correlations of approximately 0.81–0.83 are strong but not perfect. This means critics and audiences generally move in the same direction, while still leaving room for individual movies where the two groups disagree.
+
+
+```{python}
+plt.figure(figsize=(7, 5))
+plt.scatter(
+    df["rotten_tomatoes_score"],
+    df["audience_score"],
+    alpha=0.55
+)
+plt.xlabel("Rotten Tomatoes Score")
+plt.ylabel("Audience Score")
+plt.title("Critic Score vs. Audience Score")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+df_rq3 = df.copy()
+
+df_rq3["critic_audience_gap"] = (
+    df_rq3["audience_score"] -
+    df_rq3["rotten_tomatoes_score"]
+)
+
+display(
+    df_rq3["critic_audience_gap"]
+    .describe()
+    .to_frame("Critic_Audience_Gap")
+)
+```
+
+# RQ3 — Critic–Audience Gap Analysis
+
+Although critic and audience scores were strongly correlated, the gap analysis shows that they were not identical. The average critic-audience gap was +4.87 points, meaning that audience scores were, on average, about 4.9 points higher than Rotten Tomatoes scores.
+
+The median gap was +5 points, which is very close to the mean. This suggests that the positive average is not simply caused by a few extreme movies; there is a general tendency for audience scores to be slightly higher.
+
+However, disagreement varied considerably across individual movies. The standard deviation of the gap was approximately 10 points, while the observed differences ranged from −27 to +34 points. Therefore, even though critics and audiences generally agree overall, some movies received substantially different evaluations from the two groups.
+
+The quartiles make this particularly clear. For 50% of movies, the gap was between −2 and +12 points. In other words, the middle half of the movies ranged from critics rating a movie slightly higher to audiences rating it noticeably higher.
+
+
+```{python}
+rq3_features = [
+    "rotten_tomatoes_score",
+    "metacritic_score",
+    "critic_rating",
+    "release_year",
+    "movie_type",
+    "genre",
+    "sub_genre",
+    "runtime_minutes",
+    "rating",
+    "animation_type",
+    "studio",
+    "franchise",
+    "princess_movie",
+    "animal_sidekick",
+    "magic_theme",
+    "musical",
+    "family_friendly",
+    "based_on_book",
+    "based_on_true_story",
+    "remake",
+    "sequel",
+    "prequel",
+    "target_age_group"
+]
+
+X3 = df_rq3[rq3_features].copy()
+y3 = df_rq3["audience_score"].copy()
+
+X3_train, X3_test, y3_train, y3_test = train_test_split(
+    X3,
+    y3,
+    test_size=0.20,
+    random_state=RANDOM_STATE
+)
+
+rq3_models = {
+    "Linear Regression": LinearRegression(),
+    "Ridge Regression": Ridge(alpha=10.0),
+    "Random Forest": RandomForestRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Extra Trees": ExtraTreesRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Gradient Boosting": GradientBoostingRegressor(
+        random_state=RANDOM_STATE
+    )
+}
+
+rq3_cv, rq3_best_name, rq3_best_model = compare_regressors(
+    X3_train,
+    y3_train,
+    rq3_models
+)
+
+display(rq3_cv)
+print("Best RQ3 model:", rq3_best_name)
+```
+
+# RQ3 — Model Comparison Analysis
+
+Among the five regression models, Random Forest performed best, achieving the highest mean cross-validation R² of 0.745 and the lowest mean MAE of 6.25 points. This means that the model explained approximately 74.5% of the variation in audience scores, while its predictions differed from the actual audience score by about 6.3 points on average.
+
+Gradient Boosting was extremely close, with an R² of 0.744 and MAE of 6.29. Ridge Regression and Extra Trees also performed similarly, with R² values around 0.74. The small differences among these four models suggest that the relationship between critic evaluations, movie characteristics, and audience scores is relatively robust rather than dependent on one particular modeling method.
+
+Linear Regression performed noticeably worse, with an R² of 0.670 and MAE of 7.09. This suggests that the relationship is not entirely linear. Random Forest and other more flexible models can capture additional nonlinear relationships and interactions among critic scores and movie characteristics.
+
+The Random Forest results are also consistent with the earlier correlation analysis. Audience scores were already strongly correlated with Rotten Tomatoes (r = 0.826), Metacritic (r = 0.830), and critic rating (r = 0.805). Therefore, the relatively high predictive performance is reasonable: professional reviews already contain substantial information about how audiences evaluate movies.
+
+
+
+```{python}
+rq3_best_model.fit(X3_train, y3_train)
+rq3_pred = rq3_best_model.predict(X3_test)
+
+display(regression_test_metrics(y3_test, rq3_pred))
+```
+
+# Test Performance: 
+The Random Forest model achieved an R² of 0.747, MAE of 6.24, and RMSE of 7.56 on the test set. These results were highly consistent with the cross-validation performance (R² = 0.745 and MAE = 6.25), indicating strong generalization to unseen data with no clear evidence of substantial overfitting. Overall, critic evaluations and movie characteristics provide substantial predictive information about audience reception.
+
+```{python}
+rq3_importance = show_permutation_importance(
+    rq3_best_model,
+    X3_test,
+    y3_test,
+    scoring="r2"
+)
+```
+
+# RQ3 — Feature Importance Analysis
+
+The feature importance results show that Metacritic score was by far the strongest predictor of audience score, with an importance of 0.524, followed by Rotten Tomatoes score at 0.248. Together, these two critic-based measures dominated the predictive performance of the Random Forest model.
+
+In contrast, critic_rating had a much smaller importance of only 0.007. This is likely related to its extremely high correlation with Rotten Tomatoes (r = 0.974). Because the two variables contain very similar information, Rotten Tomatoes may already capture most of the predictive information that critic_rating could provide.
+
+Movie characteristics contributed very little additional predictive value. Genre (0.0025), animation type (0.0019), target age group (0.0018), studio (0.0016), sub-genre (0.0011), and other characteristics all had very small importance scores.
+
+
+### Interpretation
+
+A strong critic-audience correlation and strong predictive R² would suggest that the two groups broadly agree. However, the gap distribution should also be examined because a strong overall correlation can coexist with individual movies that divide critics and audiences.
+
+The model can describe predictable agreement patterns, but it cannot explain the psychological reasons why critics and audiences disagree because the dataset contains no viewer-level preference data.
+
+
+
+
+# Section 7 — Research Question 4: Does Theatrical Success Translate Into Streaming Engagement?
+
+## Research Question
+
+**Are movies that perform strongly in theaters also the movies that generate the most streaming hours, or do ratings, popularity, franchise, and content features add additional information?**
+
+The target is `streaming_hours_million`. Movies listed as theatrical-only naturally have zero or limited streaming observations in this dataset, so the main model focuses on movies that have an identified streaming platform.
+
+```{python}
+streaming_df = df[
+    df["streaming_platform"] != "Theatrical Only"
+].copy()
+
+print("Streaming-analysis sample size:", len(streaming_df))
+display(
+    streaming_df[
+        [
+            "streaming_hours_million",
+            "box_office_million_usd",
+            "global_popularity_index",
+            "audience_score"
+        ]
+    ].describe().T
+)
+```
+
+
+# Descriptive Analysis: 
+Among the 730 movies with streaming availability, average streaming engagement was 29.11 million hours, compared with a median of 24.40 million hours. Streaming hours ranged from 0 to 119.9 million, indicating substantial variation across movies. Box office revenue was even more dispersed, with a mean of $728.43 million, a median of $469.05 million, and a maximum of $4.39 billion. The difference between the mean and median suggests that both theatrical revenue and streaming engagement are influenced by a relatively small number of exceptionally successful movies.
+
+
+```{python}
+rq4_features = [
+    "box_office_million_usd",
+    "opening_weekend_million_usd",
+    "budget_million_usd",
+    "profit_million",
+    "roi_percent",
+    "audience_score",
+    "rotten_tomatoes_score",
+    "metacritic_score",
+    "imdb_rating",
+    "global_popularity_index",
+    "social_media_mentions_million",
+    "search_popularity",
+    "release_year",
+    "movie_type",
+    "genre",
+    "streaming_platform",
+    "franchise",
+    "sequel",
+    "remake",
+    "princess_movie",
+    "musical",
+    "family_friendly",
+    "target_age_group"
+]
+
+X4 = streaming_df[rq4_features].copy()
+y4 = streaming_df["streaming_hours_million"].copy()
+
+X4_train, X4_test, y4_train, y4_test = train_test_split(
+    X4,
+    y4,
+    test_size=0.20,
+    random_state=RANDOM_STATE
+)
+
+rq4_models = {
+    "Linear Regression": LinearRegression(),
+    "Ridge Regression": Ridge(alpha=10.0),
+    "Random Forest": RandomForestRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Extra Trees": ExtraTreesRegressor(
+        n_estimators=400,
+        random_state=RANDOM_STATE,
+        min_samples_leaf=2
+    ),
+    "Gradient Boosting": GradientBoostingRegressor(
+        random_state=RANDOM_STATE
+    )
+}
+
+rq4_cv, rq4_best_name, rq4_best_model = compare_regressors(
+    X4_train,
+    y4_train,
+    rq4_models
+)
+
+display(rq4_cv)
+print("Best RQ4 model:", rq4_best_name)
+```
+
+# Model Comparison: 
+Random Forest was the best-performing model, achieving a cross-validation R² of 0.693 and an MAE of 8.85 million streaming hours. This indicates that theatrical performance, popularity, ratings, and movie characteristics collectively contain substantial information about subsequent streaming engagement. The Random Forest substantially outperformed Linear Regression, which achieved an R² of only 0.452 and an MAE of 13.02 million hours. This difference suggests that streaming engagement is influenced by nonlinear relationships and interactions that cannot be fully captured by a simple linear model. However, the current results do not yet establish that theatrical box office success itself is the primary driver of streaming performance, because the
+
+
+Mean_CV_R2 / Mean_CV_MAE measure the model's average predictive performance across the cross-validation folds.
+
+Std_CV_R2 / Std_CV_MAE measure the stability of the model's performance across different cross-validation folds.
+
+
+```{python}
+rq4_best_model.fit(X4_train, y4_train)
+rq4_pred = rq4_best_model.predict(X4_test)
+
+display(regression_test_metrics(y4_test, rq4_pred))
+```
+
+# Test Performance: 
+The Random Forest model achieved an MAE of 8.87 million hours, an RMSE of 12.95 million hours, and an R² of 0.682 on the test set. These results were highly consistent with its cross-validation performance (MAE = 8.85 ± 0.96 million hours and R² = 0.693 ± 0.072). The test R² was only slightly lower than the cross-validation mean and remained well within the observed cross-validation variation, suggesting that the model generalizes reasonably well to unseen data without clear evidence of substantial overfitting. The RMSE was noticeably higher than the MAE, indicating that some movies had relatively large prediction errors.
+
+
+```{python}
+plt.figure(figsize=(7, 5))
+plt.scatter(
+    streaming_df["box_office_million_usd"],
+    streaming_df["streaming_hours_million"],
+    alpha=0.55
+)
+plt.xlabel("Box Office (Million USD)")
+plt.ylabel("Streaming Hours (Million)")
+plt.title("Theatrical Box Office vs. Streaming Hours")
+plt.tight_layout()
+plt.show()
+```
+
+# Scatter Plot Analysis: 
+The scatter plot shows a clear positive association between theatrical box office revenue and streaming hours. Movies with higher theatrical revenue generally tend to achieve greater streaming engagement. However, the relationship is far from deterministic. Streaming outcomes become increasingly dispersed among higher-grossing movies, with movies at similar box office levels showing substantially different streaming hours. In addition, several movies recorded zero streaming hours despite relatively high theatrical revenue, indicating that theatrical success does not automatically translate into streaming engagement. The increasing dispersion at higher box office levels also suggests a nonlinear and heterogeneous relationship, which is consistent with the substantially stronger performance of Random Forest (CV R² = 0.693 ± 0.072) compared with Linear Regression (CV R² = 0.452 ± 0.086). Overall, theatrical success appears positively associated with streaming engagement, but box office performance alone is unlikely to fully explain streaming outcomes.
+
+
+```{python}
+rq4_importance = show_permutation_importance(
+    rq4_best_model,
+    X4_test,
+    y4_test,
+    scoring="r2"
+)
+```
+
+Past theatrical financial performance provides some information about streaming engagement, but it is not the dominant source of predictive power once current popularity and streaming platform are considered.
+Box office and streaming engagement are positively associated, but much of the useful predictive information in the full model comes from platform and popularity rather than theatrical revenue itself. A movie's continuing overall popularity appears more informative for streaming engagement than its historical financial success alone.
+**Streaming platform was the strongest predictor of streaming hours.**
+Therefore, theatrical performance provides some indication of future streaming potential, but platform and continuing popularity appear to be substantially more informative for predicting streaming engagement. Overall, theatrical success may carry over into streaming performance, but it does not guarantee it.
+
+### Interpretation
+
+If box office-related variables dominate the feature importance, theatrical and streaming success are closely linked in this dataset. If popularity, ratings, or franchise variables contribute strongly, streaming engagement may represent a partially different form of movie success.
+
+Because streaming availability and platform strategy are not randomly assigned, this analysis should not be interpreted causally.
+
+
+
+
+# Section 8 — Research Question 5: Are There Distinct Movie Archetypes Beyond Existing Success Labels?
+
+## Research Question
+
+**Can movies be grouped into naturally occurring strategic/performance profiles without using the existing `success_category` or `profit_category` labels?**
+
+This is an **unsupervised learning** question. K-Means clustering is tested across several values of \(k\). The **Elbow Method** is used to identify where additional clusters provide diminishing reductions in within-cluster variation, while the **Silhouette Score** is used as a second diagnostic to evaluate cluster separation and cohesion.
+
+The final number of clusters is selected primarily from the elbow point and then checked against the silhouette results. If the two methods disagree substantially, the cluster solution should be treated as exploratory rather than as evidence of sharply separated natural groups.
+
+## 8.1 Prepare Features for Clustering
+
+The existing `success_category` and `profit_category` labels are intentionally excluded from the clustering features so that the algorithm forms groups independently of the dataset's predefined success labels.
+
+```{python}
+rq5_features = [
+    "budget_million_usd",
+    "marketing_cost_million_usd",
+    "box_office_million_usd",
+    "roi_percent",
+    "imdb_rating",
+    "audience_score",
+    "rotten_tomatoes_score",
+    "awards_won",
+    "merchandise_sales_million_usd",
+    "global_popularity_index",
+    "rewatchability_score",
+    "cultural_impact_score",
+    "social_media_mentions_million",
+    "search_popularity",
+    "streaming_hours_million"
+]
+
+X5 = df[rq5_features].copy()
+
+# K-Means cannot use missing values directly.
+# Median imputation keeps the workflow robust if any selected numeric field is missing.
+X5 = X5.fillna(X5.median(numeric_only=True))
+
+scaler5 = StandardScaler()
+X5_scaled = scaler5.fit_transform(X5)
+
+print("Clustering dataset shape:", X5_scaled.shape)
+```
+
+## 8.2 Compare Candidate Values of K
+
+For each candidate value of \(k\), two diagnostics are calculated:
+
+- **Inertia (WCSS):** lower values indicate tighter clusters, but inertia always decreases as more clusters are added.
+- **Silhouette Score:** higher values indicate stronger separation and cohesion among clusters.
+
+```{python}
+k_values = list(range(2, 11))
+
+cluster_selection_results = []
+
+for k in k_values:
+    kmeans = KMeans(
+        n_clusters=k,
+        random_state=RANDOM_STATE,
+        n_init=20
+    )
+
+    labels = kmeans.fit_predict(X5_scaled)
+
+    cluster_selection_results.append(
+        {
+            "k": k,
+            "Inertia": kmeans.inertia_,
+            "Silhouette_Score": silhouette_score(
+                X5_scaled,
+                labels
+            )
+        }
+    )
+
+cluster_selection_df = pd.DataFrame(cluster_selection_results)
+
+display(cluster_selection_df)
+```
+
+## 8.3 Elbow Method
+
+The Elbow Method looks for the point where adding another cluster produces a much smaller improvement in inertia. Because the elbow can sometimes be visually ambiguous, the code also calculates an approximate elbow using the maximum perpendicular distance from the line connecting the first and last points of the inertia curve.
+
+```{python}
+plt.figure(figsize=(7, 5))
+
+plt.plot(
+    cluster_selection_df["k"],
+    cluster_selection_df["Inertia"],
+    marker="o"
+)
+
+plt.xlabel("Number of Clusters (k)")
+plt.ylabel("Inertia (WCSS)")
+plt.title("Elbow Method for Selecting the Number of Clusters")
+plt.xticks(cluster_selection_df["k"])
+plt.tight_layout()
+plt.show()
+```
+
+
+
+```{python}
+# Approximate the elbow using the maximum perpendicular distance
+# from the straight line connecting the first and last inertia points.
+
+k_array = cluster_selection_df["k"].to_numpy(dtype=float)
+inertia_array = cluster_selection_df["Inertia"].to_numpy(dtype=float)
+
+# Normalize both axes so they are on comparable scales
+x_norm = (
+    (k_array - k_array.min()) /
+    (k_array.max() - k_array.min())
+)
+
+y_norm = (
+    (inertia_array - inertia_array.min()) /
+    (inertia_array.max() - inertia_array.min())
+)
+
+x1, y1 = x_norm[0], y_norm[0]
+x2, y2 = x_norm[-1], y_norm[-1]
+
+distances = []
+
+for x0, y0 in zip(x_norm, y_norm):
+    
+    # Perpendicular distance from point (x0, y0)
+    # to the line connecting the first and last points
+    numerator = abs(
+        (y2 - y1) * x0
+        - (x2 - x1) * y0
+        + x2 * y1
+        - y2 * x1
+    )
+    
+    denominator = np.sqrt(
+        (y2 - y1) ** 2
+        + (x2 - x1) ** 2
+    )
+    
+    distance = numerator / denominator
+    
+    distances.append(distance)
+
+cluster_selection_df["Elbow_Distance"] = distances
+
+elbow_k = int(
+    cluster_selection_df.loc[
+        cluster_selection_df["Elbow_Distance"].idxmax(),
+        "k"
+    ]
+)
+
+print("Approximate elbow k:", elbow_k)
+
+display(
+    cluster_selection_df[
+        ["k", "Inertia", "Elbow_Distance"]
+    ]
+)
+```
+
+
+
+## 8.4 Silhouette Score Check
+
+The silhouette score is used as a second diagnostic. A higher score indicates better-defined clusters.
+
+```{python}
+plt.figure(figsize=(7, 5))
+
+plt.plot(
+    cluster_selection_df["k"],
+    cluster_selection_df["Silhouette_Score"],
+    marker="o"
+)
+
+plt.xlabel("Number of Clusters (k)")
+plt.ylabel("Silhouette Score")
+plt.title("Silhouette Score by Number of Clusters")
+plt.xticks(cluster_selection_df["k"])
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+silhouette_best_k = int(
+    cluster_selection_df.loc[
+        cluster_selection_df["Silhouette_Score"].idxmax(),
+        "k"
+    ]
+)
+
+best_silhouette = float(
+    cluster_selection_df["Silhouette_Score"].max()
+)
+
+elbow_silhouette = float(
+    cluster_selection_df.loc[
+        cluster_selection_df["k"] == elbow_k,
+        "Silhouette_Score"
+    ].iloc[0]
+)
+
+print("Elbow-based k:", elbow_k)
+print("Best k based on silhouette score:", silhouette_best_k)
+print("Highest silhouette score:", round(best_silhouette, 4))
+print(
+    "Silhouette score at elbow k:",
+    round(elbow_silhouette, 4)
+)
+```
+
+
+# Analysis：
+The Elbow Method identified K = 5 as the point of diminishing returns in within-cluster variation. Although K = 2 achieved the highest Silhouette Score (0.343), the five-cluster solution was retained to provide a more detailed segmentation of movie archetypes. The lower Silhouette Score for K = 5 (0.180) indicates that these five groups are not strongly separated and may overlap. Therefore, the five-cluster solution should be interpreted as an exploratory segmentation rather than evidence of five sharply distinct natural movie categories.
+
+
+
+## 8.5 Select the Final Number of Clusters
+
+The **Elbow Method is used as the primary selection rule** for the final K-Means model, while the silhouette score is retained as a validation diagnostic.
+
+If the elbow-based \(k\) and silhouette-optimal \(k\) are different, this does not automatically mean that either method is wrong. Instead, it indicates that the natural cluster structure may be less clear and should be interpreted cautiously.
+
+```{python}
+best_k = elbow_k
+
+print("Final selected number of clusters:", best_k)
+
+if elbow_k == silhouette_best_k:
+    print(
+        "The Elbow Method and Silhouette Score agree on the same k."
+    )
+else:
+    print(
+        "The Elbow Method and Silhouette Score suggest different values of k."
+    )
+    print(
+        "The elbow-based k is used for the final model, "
+        "while the silhouette result should be discussed as a robustness check."
+    )
+```
+
+## 8.6 Fit the Final K-Means Model
+
+```{python}
+final_kmeans = KMeans(
+    n_clusters=best_k,
+    random_state=RANDOM_STATE,
+    n_init=20
+)
+
+df_clustered = df.copy()
+df_clustered["movie_cluster"] = final_kmeans.fit_predict(X5_scaled)
+
+print("Final number of clusters:", best_k)
+
+display(
+    df_clustered[
+        [
+            "movie_title",
+            "movie_cluster",
+            "success_category",
+            "profit_category"
+        ]
+    ].head(10)
+)
+```
+
+## 8.7 Numerical Cluster Profiles
+
+The following table summarizes the average financial, critical, audience, popularity, and engagement characteristics of each cluster.
+
+```{python}
+cluster_profile = (
+    df_clustered
+    .groupby("movie_cluster")[rq5_features]
+    .mean()
+    .round(2)
+)
+
+cluster_size = (
+    df_clustered["movie_cluster"]
+    .value_counts()
+    .sort_index()
+    .rename("Cluster_Size")
+)
+
+cluster_profile = cluster_profile.join(cluster_size)
+
+display(cluster_profile)
+```
+
+# Cluster Profile Analysis: 
+The five-cluster solution produced several interpretable strategic and performance profiles. Cluster 2 represented a relatively small group of global blockbusters, with the highest average box office revenue ($2.39 billion), ROI (492.14%), global popularity (91.23), cultural impact (8.95), and streaming engagement (51.98 million hours). Cluster 3 represented critically acclaimed and commercially strong movies, achieving the highest IMDb rating (7.78), audience score (78.80), and Rotten Tomatoes score (75.21), while maintaining average box office revenue of $972.12 million. In contrast, Cluster 4 contained well-received but commercially modest movies, with strong audience and critic scores but relatively low box office revenue and the lowest average ROI. Cluster 1 represented low-budget, low-engagement movies, while Cluster 0 consisted of relatively high-investment movies with weaker critical and audience reception.
+
+Cluster 0 — High Investment, Moderate Reception
+Cluster 1 — Low-Budget, Low-Engagement Movies
+Cluster 2 — Blockbuster / High-Impact Movies
+Cluster 3 — Critically Acclaimed, Strong Commercial Movies
+Cluster 4 — Well-Received, Modest Commercial Movies
+
+
+
+## 8.8 Categorical Context for the Clusters
+
+The existing success and profit labels are **not used to create the clusters**. They are shown only after clustering to help interpret whether the naturally formed groups overlap with the dataset's predefined labels.
+
+```{python}
+cluster_context = (
+    df_clustered
+    .groupby("movie_cluster")
+    .agg(
+        Most_Common_Genre=(
+            "genre",
+            lambda x: x.mode().iloc[0]
+        ),
+        Most_Common_Movie_Type=(
+            "movie_type",
+            lambda x: x.mode().iloc[0]
+        ),
+        Most_Common_Success_Category=(
+            "success_category",
+            lambda x: x.mode().iloc[0]
+        ),
+        Most_Common_Profit_Category=(
+            "profit_category",
+            lambda x: x.mode().iloc[0]
+        )
+    )
+)
+
+display(cluster_context)
+```
+
+# Categorical Cluster Context: 
+The categorical profiles provide additional evidence that the five-cluster solution captures information beyond the existing success and profit labels. Clusters 0 and 3 both had Hit and Massive Profit as their most common outcome categories, yet their underlying profiles were substantially different. Cluster 0 had relatively weak audience and critic scores despite high investment, whereas Cluster 3 achieved the strongest audience and critical reception while maintaining strong commercial performance. Similarly, Clusters 1 and 4 both had Average and Loss as their most common categories, but Cluster 4 received substantially higher audience and critic scores and more awards. These differences suggest that movies with similar commercial labels can follow very different strategic and reception profiles.
+
+
+
+## 8.9 Compare Clusters with Existing Success Labels
+
+This cross-tabulation helps determine whether the clusters simply reproduce the existing `success_category` labels or instead capture broader combinations of financial performance, ratings, popularity, and engagement.
+
+```{python}
+cluster_success_table = pd.crosstab(
+    df_clustered["movie_cluster"],
+    df_clustered["success_category"],
+    normalize="index"
+).round(3)
+
+display(cluster_success_table)
+```
+
+# Comparison with Existing Success Labels: 
+
+The cluster-success cross-tabulation shows that the K-Means clusters do not simply reproduce the existing success_category labels. Most clusters contain substantial mixtures of multiple success levels. For example, Cluster 0 consists of 45.5% Hits, 32.8% Average movies, and 15.3% Blockbusters, while Cluster 3 contains 44.0% Hits, 25.9% Blockbusters, and 22.3% Average movies. Despite having similar success-label distributions, these two clusters differ substantially in critical and audience reception. Similarly, Clusters 1 and 4 are both dominated by Average movies, but Cluster 4 has much stronger audience ratings, critic scores, and awards performance.
+
+Cluster 2 is the major exception: 96.4% of its movies are either Blockbusters (60.4%) or Mega Blockbusters (36.0%), indicating a strong relationship between this archetype and extreme commercial success. Overall, the clusters are related to commercial success but are not determined by it. They extend the existing success labels by capturing additional dimensions such as investment, critical reception, audience response, popularity, cultural impact, and streaming engagement.
+
+
+
+# RQ5 Conclusion: 
+The five-cluster solution identifies interpretable movie archetypes beyond the existing success labels. Movies with similar commercial success categories can belong to different clusters because of differences in critical reception, audience response, investment, popularity, cultural impact, and streaming engagement. However, commercial success still plays an important role, particularly in Cluster 2, which is overwhelmingly composed of Blockbusters and Mega Blockbusters. The relatively low silhouette score for K = 5 (0.180) also indicates substantial overlap among the five groups. Therefore, the clusters should be interpreted as useful exploratory performance archetypes rather than five sharply separated natural movie categories.
+
+
+
+## 8.10 PCA Visualization of the Final Clusters
+
+PCA reduces the standardized clustering variables to two dimensions for visualization only. The K-Means model itself is still fitted using the full standardized feature set.
+
+```{python}
+pca = PCA(
+    n_components=2,
+    random_state=RANDOM_STATE
+)
+
+X5_pca = pca.fit_transform(X5_scaled)
+
+pca_df = pd.DataFrame(
+    {
+        "PC1": X5_pca[:, 0],
+        "PC2": X5_pca[:, 1],
+        "Cluster": df_clustered["movie_cluster"]
+    }
+)
+
+explained_variance = (
+    pca.explained_variance_ratio_.sum()
+)
+
+print(
+    "Variance explained by the first two principal components:",
+    round(explained_variance, 4)
+)
+
+plt.figure(figsize=(8, 6))
+
+for cluster_id in sorted(pca_df["Cluster"].unique()):
+    subset = pca_df[
+        pca_df["Cluster"] == cluster_id
+    ]
+
+    plt.scatter(
+        subset["PC1"],
+        subset["PC2"],
+        alpha=0.60,
+        label=f"Cluster {cluster_id}"
+    )
+
+plt.xlabel("Principal Component 1")
+plt.ylabel("Principal Component 2")
+plt.title("Movie Clusters in Two-Dimensional PCA Space")
+plt.legend()
+plt.tight_layout()
+plt.show()
+```
+
+### Interpretation
+
+The Elbow Method identifies the point at which adding more clusters produces diminishing reductions in within-cluster variation, while the Silhouette Score evaluates how well separated the resulting clusters are. These two diagnostics should be interpreted together rather than relying only on one metric.
+
+After selecting the final \(k\), the numerical cluster profiles can reveal movie archetypes such as high-budget/high-popularity titles, lower-budget/high-ROI titles, critically strong but commercially moderate movies, or low-engagement titles. The categorical context and success-label cross-tabulation then show whether these clusters provide information beyond the dataset's predefined success categories.
+
+However, the existence of K-Means clusters does **not automatically prove that sharply distinct natural movie archetypes exist**. If the elbow is weak, the silhouette scores are low, the clusters strongly overlap in the PCA visualization, or the profiles are only slightly different, the correct conclusion is that the dataset has limited natural separation. In that case, the clusters should be described as **exploratory segmentation** rather than as clearly distinct movie types.
+
+# Section 9 — Cross-Question Summary
+
+```{python}
+summary_table = pd.DataFrame(
+    {
+        "Research Question": [
+            "RQ1: Commercial success classification",
+            "RQ2: Box office prediction",
+            "RQ3: Critic vs. audience response",
+            "RQ4: Streaming engagement prediction",
+            "RQ5: Movie archetype clustering"
+        ],
+        "Problem Type": [
+            "Multiclass Classification",
+            "Regression + Feature-Set Comparison",
+            "Regression + Correlation Analysis",
+            "Regression",
+            "Unsupervised Clustering"
+        ],
+        "Selection Criterion": [
+            "5-fold CV Weighted F1",
+            "5-fold CV R2 and MAE",
+            "5-fold CV R2 and MAE",
+            "5-fold CV R2 and MAE",
+            "Elbow Method + Silhouette Score"
+        ]
+    }
+)
+
+display(summary_table)
+```
+
